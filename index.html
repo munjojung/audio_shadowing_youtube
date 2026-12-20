@@ -1737,6 +1737,8 @@
         const audio = document.getElementById('mainAudio');
         const fileInput = document.getElementById('bundleFiles');
         if (!audio) return;
+        // Administrator inspection may play content without changing learner progress.
+        if (new URLSearchParams(location.search).get('readonly') === '1') return;
 
         const today = () => new Intl.DateTimeFormat('en-CA', {
             timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -2134,6 +2136,13 @@
     </script>
 
     <!-- Independent learning analytics: does not alter player UI -->
-    <script src="/scripts/learning-analytics.js" defer></script>
+    <script>
+      if (new URLSearchParams(location.search).get('readonly') !== '1') {
+        const analytics = document.createElement('script');
+        analytics.src = '/scripts/learning-analytics.js';
+        analytics.defer = true;
+        document.head.append(analytics);
+      }
+    </script>
 </body>
 </html>
