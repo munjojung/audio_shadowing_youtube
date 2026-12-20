@@ -198,7 +198,7 @@ test('explicit lookup rejects unpublished or unavailable review content without 
 test('learning link preserves explicit content and player rejects invalid IDs without unrelated fallback', () => {
   const calendar = require('node:fs').readFileSync(path.resolve('admin-calendar.html'), 'utf8');
   const player = require('node:fs').readFileSync(path.resolve('index.html'), 'utf8');
-  assert.match(calendar, /\/\?content='\+encodeURIComponent\(d\.learning\.contentId\)\+'&readonly=1/);
+  assert.match(calendar, /admin-daily\.html\?date='\+encodeURIComponent\(selected\)/);
   assert.match(player, /let selected = requestedId \? published\.find\(item => item\.id === requestedId\) : null/);
   assert.match(player, /if \(!selected\) throw new Error/);
 });

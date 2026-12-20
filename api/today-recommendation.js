@@ -32,15 +32,20 @@ module.exports = async (req, res) => {
   if (!validDate(date)) return res.status(500).json({ ok: false, error: 'Invalid server date' });
   try {
     const pool = getPool();
-    // Daily recommendation delivery is the automatic finalization trigger.
-    // Only today's learner delivery finalizes; administrator reads remain read-only.
+    // Daily learner delivery finalizes and locks today's assignment in one transaction.
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['shadowing-daily:'+date]);
       const active = await client.query('SELECT id FROM learning_schedules WHERE enabled=true ORDER BY id DESC LIMIT 1');
       const override = await client.query('SELECT 1 FROM daily_schedule_overrides WHERE learning_date=$1::date',[date]);
       if (active.rowCount || override.rowCount) await finalizeDay(client, date, active.rowCount ? active.rows[0].id : 1);
+      const locked = await client.query(`UPDATE daily_content_history SET edit_locked_at=COALESCE(edit_locked_at,now()) WHERE learning_date=$1::date RETURNING content_id,selection_type,guide_version`,[date]);
       await client.query('COMMIT');
+      if (locked.rowCount) {
+        const lesson = await pool.query('SELECT title FROM contents WHERE id=$1',[locked.rows[0].content_id]);
+        return res.status(200).json({ok:true,date,available:true,content_id:locked.rows[0].content_id,title:lesson.rows[0]?.title||'',source:locked.rows[0].selection_type,confirmed:true,guide_version:locked.rows[0].guide_version});
+      }
     } catch (e) {
       try { await client.query('ROLLBACK'); } catch (_) {}
       if (e.status === 400 && e.message === 'No recommendation for this date') return unavailable(res,date,'no_published_contents');

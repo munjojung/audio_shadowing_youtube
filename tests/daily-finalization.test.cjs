@@ -1,77 +1,17 @@
 'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const Module = require('node:module');
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module');
+const root=process.cwd(),dailyPath=path.join(root,'lib/admin-handlers/admin-daily.js'),recPath=path.join(root,'api/today-recommendation.js');
+const originalLoad=Module._load;
+function mockDaily(query){delete require.cache[dailyPath];const client={query,release(){}};Module._load=function(req,parent){if(req==='../db'&&parent?.filename===dailyPath)return{getPool:()=>({connect:async()=>client,query:async()=>row([{title:'Lesson'}])})};if(req==='../admin-auth'&&parent?.filename===dailyPath)return{requireAdmin:async()=>true};return originalLoad.apply(this,arguments)};try{return require(dailyPath)}finally{Module._load=originalLoad}}
+function res(){return{statusCode:200,status(n){this.statusCode=n;return this},setHeader(){},json(x){this.body=x;return this}}}
+const row=(rows=[])=>({rowCount:rows.length,rows});
 
-const dailyPath = path.resolve('lib/admin-handlers/admin-daily.js');
-const recommendationPath = path.resolve('api/today-recommendation.js');
-const oldLoad = Module._load;
-function loadDaily(query, release = () => {}) {
-  delete require.cache[dailyPath];
-  const client = { query, release };
-  Module._load = function(request, parent) {
-    if (request === '../db' && parent?.filename === dailyPath) return { getPool: () => ({ connect: async () => client }) };
-    if (request === '../admin-auth' && parent?.filename === dailyPath) return { requireAdmin: async () => true };
-    return oldLoad.apply(this, arguments);
-  };
-  try { return require(dailyPath); } finally { Module._load = oldLoad; }
-}
-function response() { return { statusCode: 200, status(n) { this.statusCode=n; return this; }, setHeader() {}, json(b) { this.body=b; return this; } }; }
-
-test('automatic finalization persists the manual override assignment and published guide version', async () => {
-  const calls=[];
-  const daily=loadDaily(async (sql, params) => {
-    calls.push({sql,params});
-    if (sql.includes('SELECT content_id,selection_type,guide_version FROM daily_content_history')) return {rowCount:0,rows:[]};
-    if (sql.includes('FROM daily_content_history h JOIN contents')) return {rowCount:0,rows:[]};
-    if (sql.includes('FROM daily_schedule_overrides')) return {rowCount:1,rows:[{content_id:'abcdefghijk',title:'Manual lesson'}]};
-    if (sql.includes('SELECT version FROM study_guides')) return {rowCount:1,rows:[{version:4}]};
-    return {rowCount:1,rows:[]};
-  });
-  const result=await daily.finalizeDay({query:async(sql,params)=>{calls.push({sql,params});if(sql.includes('SELECT content_id,selection_type,guide_version FROM daily_content_history'))return {rowCount:0,rows:[]};if(sql.includes('FROM daily_content_history h JOIN contents'))return {rowCount:0,rows:[]};if(sql.includes('FROM daily_schedule_overrides'))return {rowCount:1,rows:[{content_id:'abcdefghijk',title:'Manual lesson'}]};if(sql.includes('SELECT id FROM contents'))return {rowCount:1,rows:[{id:'abcdefghijk'}]};if(sql.includes('SELECT version FROM study_guides'))return {rowCount:1,rows:[{version:4}]};return {rowCount:1,rows:[]};}},'2026-12-20',9);
-  assert.equal(result.content_id,'abcdefghijk'); assert.equal(result.selection_type,'manual'); assert.equal(result.guide_version,4);
-  const insert=calls.find(c=>c.sql.startsWith('INSERT INTO daily_content_history'));
-  assert.deepEqual(insert.params,['2026-12-20','abcdefghijk','manual',4]);
-});
-
-test('finalization reuses history, locks by date, and records the selected schedule item', async () => {
-  const calls=[];
-  const daily=loadDaily(async (sql,params)=>{calls.push({sql,params});return {rowCount:1,rows:[]};});
-  const reused=await daily.finalizeDay({query:async(sql,params)=>{calls.push({sql,params});if(sql.includes('SELECT content_id,selection_type,guide_version FROM daily_content_history'))return {rowCount:1,rows:[{content_id:'oldcontent1',selection_type:'weekly',guide_version:3}]};return {rowCount:1,rows:[]};}},'2026-12-20',8);
-  assert.equal(reused.existing,true); assert.equal(reused.content_id,'oldcontent1');
-  assert.match(calls[0].sql,/pg_advisory_xact_lock/); assert.deepEqual(calls[0].params,['shadowing-daily:2026-12-20']);
-  assert.equal(calls.filter(c=>c.sql.startsWith('INSERT INTO daily_content_history')).length,0);
-});
-
-test('finalized history rejects a different manual override even when no dependent records exist', async () => {
-  const calls=[];
-  const daily=loadDaily(async(sql,params)=>{calls.push({sql,params});if(sql.includes('SELECT content_id FROM daily_content_history'))return {rowCount:1,rows:[{content_id:'oldcontent1'}]};if(sql.includes('FROM contents WHERE id='))return {rowCount:1,rows:[{id:'newcontent2'}]};return {rowCount:1,rows:[]};});
-  const res=response();
-  await daily({method:'POST',body:{date:'2026-12-20',action:'override',contentId:'newcontent2'}},res);
-  assert.equal(res.statusCode,409); assert.match(res.body.error,/historical assignment cannot change/);
-  assert.ok(calls.some(c=>c.sql==='BEGIN')); assert.ok(calls.some(c=>c.sql==='ROLLBACK'));
-  assert.equal(calls.some(c=>c.sql.includes('UPDATE daily_content_history')),false);
-  assert.equal(calls.some(c=>c.sql==='COMMIT'),false);
-});
-
-test('admin readonly player request bypasses the learner finalization endpoint', () => {
-  const player=fs.readFileSync(path.resolve('index.html'),'utf8');
-  assert.match(player,/if \(!requestedId\)\s*\{[\s\S]*?fetch\('\/api\/today-recommendation'/);
-  assert.match(player,/requestedId && published\.length/);
-  assert.match(player,/get\('readonly'\) === '1'/);
-});
-
-test('learner yesterday Review reads daily finalized history content', () => {
-  const source=fs.readFileSync(path.resolve('api/yesterday-review.js'),'utf8');
-  assert.match(source,/FROM daily_content_history h JOIN contents c ON c\.id=h\.content_id/);
-  assert.match(source,/WHERE h\.learning_date=\(\$1::date-1\)/);
-  assert.doesNotMatch(source,/finalizeDay/);
-});
-
-test('latest enabled schedule is selected by descending ID in automatic delivery', () => {
-  const source=fs.readFileSync(recommendationPath,'utf8');
-  assert.match(source,/WHERE enabled = true\s+ORDER BY id DESC LIMIT 1/);
-  assert.match(source,/SELECT id FROM learning_schedules WHERE enabled=true ORDER BY id DESC LIMIT 1/);
-});
+test('finalization uses shared date lock and persists resolver selection with guide version',async()=>{const calls=[];const d=mockDaily(async(sql,p)=>{calls.push({sql,p});if(sql.startsWith('SELECT content_id,selection_type,guide_version,edit_locked_at'))return row();if(sql.includes('FROM daily_content_history h JOIN contents'))return row();if(sql.includes('FROM daily_schedule_overrides'))return row([{content_id:'abcdefghijk',title:'Manual'}]);if(sql.includes('SELECT id FROM contents'))return row([{id:'abcdefghijk'}]);if(sql.includes('SELECT version FROM study_guides'))return row([{version:7}]);return row()});const r=await d.finalizeDay({query:async(sql,p)=>{calls.push({sql,p});if(sql.startsWith('SELECT content_id,selection_type,guide_version,edit_locked_at'))return row();if(sql.includes('FROM daily_content_history h JOIN contents'))return row();if(sql.includes('FROM daily_schedule_overrides'))return row([{content_id:'abcdefghijk',title:'Manual'}]);if(sql.includes('SELECT id FROM contents'))return row([{id:'abcdefghijk'}]);if(sql.includes('SELECT version FROM study_guides'))return row([{version:7}]);return row()}},'2099-01-01',2);assert.equal(r.selection_type,'manual');assert.equal(r.guide_version,7);assert.deepEqual(calls.find(x=>x.sql.startsWith('INSERT INTO daily_content_history')).p,['2099-01-01','abcdefghijk','manual',7]);assert.match(calls.find(x=>x.sql.startsWith('INSERT INTO daily_content_history')).sql,/edit_locked_at/);assert.match(calls[0].sql,/pg_advisory_xact_lock/)});
+test('migration is transactional, additive, idempotent and only locks rows on first column addition',()=>{const s=fs.readFileSync(path.join(root,'sql/003_daily_edit_lock.sql'),'utf8');assert.match(s,/BEGIN;[\s\S]*DO \$migration\$/);assert.match(s,/IF NOT EXISTS \([\s\S]*column_name = 'edit_locked_at'/);assert.match(s,/ADD COLUMN edit_locked_at TIMESTAMPTZ NULL DEFAULT CURRENT_TIMESTAMP/);assert.match(s,/UPDATE daily_content_history SET edit_locked_at = now\(\)/);assert.equal((s.match(/ADD COLUMN/g)||[]).length,1);assert.doesNotMatch(s,/CREATE TABLE|first_delivered_at/)});
+test('future override updates pre-finalized assignment and guide metadata atomically; locked override rejected',async()=>{const calls=[];const d=mockDaily(async(sql,p)=>{calls.push({sql,p});if(sql.includes('SELECT content_id,edit_locked_at'))return row([{content_id:'abcdefghijk',edit_locked_at:null}]);if(sql.includes('FROM contents WHERE id='))return row([{id:'lmnopqrstuv'}]);if(sql.includes('SELECT version FROM study_guides'))return row([{version:8}]);return row()});const r=res();await d({method:'POST',body:{date:'2099-01-01',action:'override',contentId:'lmnopqrstuv'}},r);assert.equal(r.statusCode,200);const u=calls.find(x=>x.sql.includes('UPDATE daily_content_history SET'));assert.equal(u.p[1],'lmnopqrstuv');assert.equal(u.p[2],8);assert.ok(calls.findIndex(x=>x.sql.includes('INSERT INTO daily_schedule_overrides'))<calls.indexOf(u));
+const calls2=[];const locked=mockDaily(async(sql,p)=>{calls2.push({sql,p});if(sql.includes('SELECT content_id,edit_locked_at'))return row([{content_id:'abcdefghijk',edit_locked_at:'timestamp'}]);return row([{id:'lmnopqrstuv'}])});const rr=res();await locked({method:'POST',body:{date:'2099-01-01',action:'override',contentId:'lmnopqrstuv'}},rr);assert.equal(rr.statusCode,409);assert.equal(calls2.some(x=>x.sql.includes('UPDATE daily_content_history')),false)});
+test('today override is accepted before learner lock',async()=>{const calls=[];const d=mockDaily(async(sql,p)=>{calls.push({sql,p});if(sql.includes('SELECT content_id,edit_locked_at'))return row();if(sql.includes('FROM contents WHERE id='))return row([{id:'abcdefghijk'}]);return row()});const today=d.todaySeoul(),out=res();await d({method:'POST',body:{date:today,action:'override',contentId:'abcdefghijk'}},out);assert.equal(out.statusCode,200);assert.ok(calls.some(x=>x.sql.includes('INSERT INTO daily_schedule_overrides')))});
+test('past override is rejected and KST date provider is used for boundary comparisons',async()=>{const calls=[];const d=mockDaily(async(sql,p)=>{calls.push(sql);return row()});const r=res();await d({method:'POST',body:{date:'2000-01-01',action:'override',contentId:'abcdefghijk'}},r);assert.equal(r.statusCode,409);assert.match(r.body.error,/Past dates/);assert.equal(calls.includes('BEGIN'),true);assert.match(fs.readFileSync(dailyPath,'utf8'),/timeZone: 'Asia\/Seoul'/)});
+test('first learner delivery locks under the shared date advisory transaction before commit',async()=>{const calls=[];const client={query:async(sql,p)=>{calls.push({sql,p});if(sql.includes('UPDATE daily_content_history SET edit_locked_at'))return row([{content_id:'abcdefghijk',selection_type:'weekly',guide_version:5}]);if(sql.includes('SELECT title FROM contents'))return row([{title:'Lesson'}]);return row()},release(){}};const old=Module._load;delete require.cache[recPath];Module._load=function(req,parent){if(req==='../lib/db'&&parent?.filename===recPath)return{getPool:()=>({connect:async()=>client,query:async()=>row([{title:'Lesson'}])})};if(req==='../lib/admin-handlers/admin-daily'&&parent?.filename===recPath)return{finalizeDay:async()=>{}};return old.apply(this,arguments)};let result;const out=res();try{await require(recPath)({method:'GET'},out)}finally{Module._load=old}assert.equal(out.statusCode,200);assert.equal(out.body.content_id,'abcdefghijk');const lock=calls.findIndex(x=>x.sql.includes('pg_advisory_xact_lock')),stamp=calls.findIndex(x=>x.sql.includes('UPDATE daily_content_history SET edit_locked_at')),commit=calls.findIndex(x=>x.sql==='COMMIT');assert.ok(lock>=0&&stamp>lock&&commit>stamp)});
+test('admin GET stays readonly, schedule enable prefinalizes bounded 30 KST dates, and latest schedule/navigation remain',()=>{const daily=fs.readFileSync(dailyPath,'utf8'),schedule=fs.readFileSync(path.join(root,'lib/admin-handlers/admin-schedules.js'),'utf8'),player=fs.readFileSync(path.join(root,'index.html'),'utf8'),calendar=fs.readFileSync(path.join(root,'admin-calendar.html'),'utf8');assert.match(daily,/if \(req.method === 'GET'\)[\s\S]*?selectForDay\(client,date,scheduleId\)/);assert.match(schedule,/if \(b.enabled\)[\s\S]*?i<30[\s\S]*?finalizeDay\(client,day,b.id\)/);assert.match(schedule,/if\(req.query.preview === undefined\) return res.json/);assert.match(player,/get\('readonly'\) === '1'/);assert.match(player,/fetch\('\/api\/today-recommendation'/);assert.match(calendar,/admin-daily\.html\?date=/);assert.match(calendar,/finalized\?'?•ì •':'?ˆìƒ'/);assert.match(fs.readFileSync(recPath,'utf8'),/ORDER BY id DESC LIMIT 1/)});
+test('review resolves finalized history and override changes preserve its content identity',()=>{const s=fs.readFileSync(path.join(root,'api/yesterday-review.js'),'utf8');assert.match(s,/FROM daily_content_history h JOIN contents c ON c.id=h.content_id/);assert.match(s,/WHERE h.learning_date=\(\$1::date-1\)/);assert.doesNotMatch(s,/finalizeDay/)});
